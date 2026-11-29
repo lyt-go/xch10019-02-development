@@ -616,6 +616,7 @@ SEED_ROWS: dict[str, list[dict[str, Any]]] = {
   '分析人': '数据分析样例3',
   '分析日期': '2026-09-03',
   '备注说明': '数据分析样例3'}],
+    "release_handover": [],
     "annual_summary": [{'id': 1,
   'status': '编制中',
   'pending': True,

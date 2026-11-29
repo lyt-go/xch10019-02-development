@@ -37,6 +37,10 @@
       <button class="btn ghost" data-testid="reset" type="button" @click="resetFilters">重置条件</button>
     </form>
 
+    <p v-if="receiptNotice" class="receipt-banner" data-testid="receipt-notice" role="status">
+      {{ receiptNotice }}
+    </p>
+
     <div class="table-scroll"><table class="data-table">
       <thead>
         <tr>
@@ -59,6 +63,24 @@
               @click="runAction(action, row)"
             >
               {{ action }}
+            </button>
+            <button
+              v-if="meta.card"
+              class="link"
+              type="button"
+              :data-testid="`card-${row.id}`"
+              @click="openCard(row)"
+            >
+              {{ meta.card.label }}
+            </button>
+            <button
+              v-if="meta.key === 'tracking_device'"
+              class="link"
+              type="button"
+              :data-testid="`receipt-${row.id}`"
+              @click="openDeviceReceipt(row)"
+            >
+              回收回执
             </button>
           </td>
         </tr>
@@ -86,6 +108,59 @@
       </form>
     </div>
 
+    <div v-if="actionForm" class="modal-backdrop" data-testid="action-modal">
+      <form class="modal" @submit.prevent="submitActionForm">
+        <h3>{{ actionForm.action }} · {{ meta.entity }} {{ actionForm.row.id }}</h3>
+        <p class="page-desc">交接待办项圈必须属于本档案的救护对象；留空项圈编号则按原口径直接放归。</p>
+        <label v-for="field in actionForm.fields" :key="field" class="create-field">
+          <span>{{ field }}</span>
+          <input v-model="actionForm.values[field]" :data-testid="`action-field-${field}`" :required="field === '交接人' && !!actionForm.values['项圈编号']" />
+        </label>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="actionForm = null">取消</button>
+          <button class="btn primary" data-testid="submit-action" type="submit" :disabled="acting">
+            {{ acting ? '提交中…' : '确认' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div v-if="cardView" class="modal-backdrop" data-testid="card-modal">
+      <div class="modal card-modal">
+        <h3>{{ cardView.cardNo || `放归交接卡 · ${cardView.rescueNo}` }}</h3>
+        <dl class="card-grid" data-testid="card-detail">
+          <div><dt>救护档案编号</dt><dd data-testid="card-rescue-no">{{ cardView.rescueNo }}</dd></div>
+          <div><dt>救护对象</dt><dd>{{ cardView.individual }}</dd></div>
+          <div><dt>救护日期</dt><dd data-testid="card-rescue-date">{{ cardView.rescueDate || '—' }}</dd></div>
+          <div><dt>救护措施</dt><dd data-testid="card-measures">{{ cardView.measures || '—' }}</dd></div>
+          <div><dt>交接项圈</dt><dd>{{ cardView.device || '—' }}</dd></div>
+          <div><dt>交接状态</dt><dd data-testid="card-status">{{ cardView.status }}</dd></div>
+        </dl>
+        <section class="receipt-box" data-testid="card-receipt">
+          <h4>交接回执</h4>
+          <p>{{ cardView.receipt.message }}</p>
+          <p>
+            <strong>能否带原设备出发：</strong>
+            <span data-testid="card-can-take">{{ cardView.receipt.canTakeDevice ? '可以' : '不可以' }}</span>
+          </p>
+          <p><strong>下一步：</strong>{{ cardView.receipt.nextStep }}</p>
+          <p v-if="cardView.receipt.recall">
+            <strong>回收回执：</strong>
+            {{ cardView.receipt.recall.status }} ·
+            <span data-testid="card-recall-expected">{{ cardView.receipt.recall.expectedAt || '—' }}</span>
+            <template v-if="cardView.receipt.recall.blockedBy">（{{ cardView.receipt.recall.blockedBy }}）</template>
+          </p>
+          <p v-if="cardView.receipt.effectiveWear">
+            <strong>生效佩戴：</strong>
+            救护档案 {{ cardView.receipt.effectiveWear.rescueNo }} · {{ cardView.receipt.effectiveWear.individual }}
+          </p>
+        </section>
+        <div class="page-actions">
+          <button class="btn" type="button" @click="cardView = null">关闭</button>
+        </div>
+      </div>
+    </div>
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
       <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
@@ -100,21 +175,34 @@ import {
   createEntry,
   downloadEntries,
   listEntries,
+  loadDeviceReceipt,
+  loadHandoverCard,
   moduleMeta,
   runAction as applyAction,
 } from '@/api/backend-service'
-import type { EntryRow } from '@/data/types'
+import type { DeviceReceipt } from '@/api/backend-service'
+import type { EntryRow, HandoverCard } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
+const receiptNotice = ref('')
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+const acting = ref(false)
+const actionForm = ref<{
+  action: string
+  row: EntryRow
+  fields: string[]
+  values: Record<string, string>
+} | null>(null)
+const cardView = ref<HandoverCard | null>(null)
+
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -166,13 +254,64 @@ async function submitCreate() {
 }
 
 async function runAction(action: string, row: EntryRow) {
+  const fields = meta.actionForms?.[action] ?? []
+  if (fields.length) {
+    actionForm.value = {
+      action,
+      row,
+      fields,
+      values: Object.fromEntries(fields.map((field) => [field, ''])),
+    }
+    return
+  }
+  await performAction(action, row, {})
+}
+
+async function submitActionForm() {
+  if (!actionForm.value) return
+  await performAction(actionForm.value.action, actionForm.value.row, actionForm.value.values)
+}
+
+async function performAction(action: string, row: EntryRow, values: Record<string, string>) {
+  acting.value = true
   errorMessage.value = ''
+  receiptNotice.value = ''
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    const result = await applyAction(meta.key, Number(row.id), action, values)
+    const receipt = result.receipt as
+      | { message?: string; canTakeDevice?: boolean; recall?: { expectedAt?: string | null } }
+      | undefined
     if (!result.ok) throw new Error(result.message)
+    actionForm.value = null
+    // 回执写进提示条，让救护员从回执得知能否带原设备出发、回收何时办完。
+    const extra = receipt?.recall?.expectedAt ? `（回收预计：${receipt.recall.expectedAt}）` : ''
+    receiptNotice.value = `${result.message}${extra}`
     await reload()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
+  } finally {
+    acting.value = false
+  }
+}
+
+async function openCard(row: EntryRow) {
+  errorMessage.value = ''
+  try {
+    cardView.value = await loadHandoverCard(Number(row.id))
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '交接卡读取失败'
+  }
+}
+
+async function openDeviceReceipt(row: EntryRow) {
+  errorMessage.value = ''
+  try {
+    const receipt: DeviceReceipt = await loadDeviceReceipt(Number(row.id))
+    receiptNotice.value = `设备 ${receipt.deviceNo} · 救护档案 ${receipt.rescueNo || '—'} · 回收 ${receipt.status}` +
+      (receipt.expectedAt ? `，预计 ${receipt.expectedAt}` : '') +
+      (receipt.blockedBy ? `（${receipt.blockedBy}）` : '')
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '回收回执读取失败'
   }
 }
 

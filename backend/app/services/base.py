@@ -44,6 +44,17 @@ class BaseModuleService:
     def get_entry(self, entry_id: int) -> dict[str, Any] | None:
         return store.find(self.MODULE, entry_id)
 
+    def not_found(self, entry_id: int) -> str:
+        return f"{self.ENTITY} {entry_id} 不存在或已归档"
+
+    def form_policy(self) -> dict[str, Any]:
+        """登记表单的必填与只读约定，供工作台按模块渲染。"""
+        return {
+            "required": list(self.REQUIRED_FIELDS),
+            "readonly": list(self.REQUIRED_FIELDS),
+            "lockedWhen": [],
+        }
+
     def create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
         with store.edit(self.MODULE):
             return self._create_entry(values)
@@ -64,14 +75,18 @@ class BaseModuleService:
         rows.append(entry)
         return entry, []
 
+    def edit_scope(self):
+        """一次动作可能联动多个模块时，由领域服务声明要锁定的模块。"""
+        return store.edit(self.MODULE)
+
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        with store.edit(self.MODULE):
+        with self.edit_scope():
             return self._run_action(entry_id, action)
 
     def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         entry = store.find(self.MODULE, entry_id)
         if entry is None:
-            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+            return None, self.not_found(entry_id)
         target = self.ACTION_RULES.get(action)
         if target is None:
             return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
